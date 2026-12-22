@@ -983,7 +983,7 @@ void AddrManImpl::ResolveCollisions_()
     }
 }
 
-std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_(const std::unordered_set<Network>& networks)
+std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
     AssertLockHeld(cs);
 
@@ -994,8 +994,8 @@ std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_(const std::u
     // Selects a random element from m_tried_collisions
     std::advance(it, insecure_rand.randrange(m_tried_collisions.size()));
 
-    // If its to-be-evicted entry is not on one of the `networks`, move through
-    // the set, wrapping around, until one on a reachable network is found.
+    // If its to-be-evicted entry is not on one of the `networks` or was tried after
+    // `max_last_try`, move through the set, wrapping around, until a match is found.
     const size_t num_collisions{m_tried_collisions.size()};
     for (size_t i{0}; i < num_collisions; ++i) {
         if (it == m_tried_collisions.end()) it = m_tried_collisions.begin();
@@ -1018,7 +1018,7 @@ std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_(const std::u
         if (Assume(id_old != -1)) {
             const AddrInfo& info_old = mapInfo[id_old];
             // The old entry can't be tested if its network isn't one we can reach.
-            if (networks.empty() || networks.contains(info_old.GetNetwork())) {
+            if ((networks.empty() || networks.contains(info_old.GetNetwork())) && info_old.m_last_try <= max_last_try) {
                 return {info_old, info_old.m_last_try};
             }
         }
@@ -1236,11 +1236,11 @@ void AddrManImpl::ResolveCollisions()
     Check();
 }
 
-std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision(const std::unordered_set<Network>& networks)
+std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
     LOCK(cs);
     Check();
-    auto ret = SelectTriedCollision_(networks);
+    auto ret = SelectTriedCollision_(networks, max_last_try);
     Check();
     return ret;
 }
@@ -1346,9 +1346,9 @@ void AddrMan::ResolveCollisions()
     m_impl->ResolveCollisions();
 }
 
-std::pair<CAddress, NodeSeconds> AddrMan::SelectTriedCollision(const std::unordered_set<Network>& networks)
+std::pair<CAddress, NodeSeconds> AddrMan::SelectTriedCollision(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
-    return m_impl->SelectTriedCollision(networks);
+    return m_impl->SelectTriedCollision(networks, max_last_try);
 }
 
 std::pair<CAddress, NodeSeconds> AddrMan::Select(bool new_only, const std::unordered_set<Network>& networks) const

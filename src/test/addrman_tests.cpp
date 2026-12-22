@@ -1074,6 +1074,34 @@ BOOST_AUTO_TEST_CASE(addrman_select_tried_collision_networks)
     }
 }
 
+BOOST_AUTO_TEST_CASE(addrman_select_tried_collision_last_try)
+{
+    auto addrman{std::make_unique<AddrMan>(EMPTY_NETGROUPMAN, DETERMINISTIC, GetCheckRatio(m_node))};
+    FakeNodeClock clock{};
+    CNetAddr source{ResolveIP("252.2.2.2")};
+
+    // addr36 collides with addr19 in the tried table.
+    CService addr19{ResolveService("250.1.1.19")};
+    BOOST_CHECK(addrman->Add({CAddress(addr19, NODE_NONE)}, source));
+    BOOST_CHECK(addrman->Good(addr19));
+    clock += 5h;
+    CService addr36{ResolveService("250.1.1.36")};
+    BOOST_CHECK(addrman->Add({CAddress(addr36, NODE_NONE)}, source));
+    BOOST_CHECK(!addrman->Good(addr36));
+
+    const auto select_not_recent{[&] {
+        return addrman->SelectTriedCollision({NET_IPV4}, Now<NodeSeconds>() - 10min).first;
+    }};
+    BOOST_CHECK_EQUAL(select_not_recent().ToStringAddrPort(), "250.1.1.19:0");
+
+    // Once tried, the collision is skipped with the filter, but stays pending.
+    addrman->Attempt(addr19, /*fCountFailure=*/false, Now<NodeSeconds>());
+    BOOST_CHECK(!select_not_recent().IsValid());
+    BOOST_CHECK_EQUAL(addrman->SelectTriedCollision({NET_IPV4}).first.ToStringAddrPort(), "250.1.1.19:0");
+    clock += 10min;
+    BOOST_CHECK_EQUAL(select_not_recent().ToStringAddrPort(), "250.1.1.19:0");
+}
+
 BOOST_AUTO_TEST_CASE(addrman_evictionworks)
 {
     auto addrman = std::make_unique<AddrMan>(EMPTY_NETGROUPMAN, DETERMINISTIC, GetCheckRatio(m_node));
