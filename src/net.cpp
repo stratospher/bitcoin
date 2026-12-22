@@ -2811,7 +2811,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         auto now = GetTime<std::chrono::microseconds>();
         bool anchor = false;
         bool fFeeler = false;
-        // If set, this feeler is restricted to new table addresses from direct_feeler_nets.
+        // If set, this feeler is restricted to addresses from direct_feeler_nets.
         bool direct_feeler = false;
         std::unordered_set<Network> direct_feeler_nets;
         std::optional<Network> preferred_net;
@@ -2936,9 +2936,26 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 const auto& feeler_nets{direct_feeler ? direct_feeler_nets : reachable_nets};
                 // First, try to get a tried table collision address. This returns
                 // an empty (invalid) address if there are no collisions to try.
-                // Collision addresses can be from any network, so this is left to the regular feeler.
                 if (!direct_feeler) {
                     std::tie(addr, addr_last_try) = addrman.get().SelectTriedCollision();
+                } else if (nTries == 1) {
+                    // Only ask for a collision on the first try. If the checks below reject
+                    // it, asking again would likely return the same address, so use the new
+                    // table for the remaining tries.
+
+                    // Only test IPv4/IPv6 addresses that we connect to without a proxy.
+                    std::unordered_set<Network> collision_nets;
+                    for (const Network net : {NET_IPV4, NET_IPV6}) {
+                        if (direct_feeler_nets.contains(net)) collision_nets.insert(net);
+                    }
+                    // If there are no such networks, leave addr empty so that a new table address
+                    // is picked below. Passing an empty set would mean "any network".
+                    if (!collision_nets.empty()) {
+                        // Skip addresses tried in the last 10 minutes. An address that didn't
+                        // answer is replaced 60 seconds after the last attempt, so trying it
+                        // again too soon would only delay that.
+                        std::tie(addr, addr_last_try) = addrman.get().SelectTriedCollision(collision_nets, Now<NodeSeconds>() - 10min);
+                    }
                 }
 
                 if (!addr.IsValid()) {
