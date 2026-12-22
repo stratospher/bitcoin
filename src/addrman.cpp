@@ -953,6 +953,7 @@ void AddrManImpl::ResolveCollisions_()
 
                 // Has successfully connected in last X hours
                 if (current_time - info_old.m_last_success < ADDRMAN_REPLACEMENT) {
+                    LogDebug(BCLog::ADDRMAN, "Keeping %s, not replacing with %s in tried table\n", info_old.ToStringAddrPort(), info_new.ToStringAddrPort());
                     erase_collision = true;
                 } else if (current_time - info_old.m_last_try < ADDRMAN_REPLACEMENT) { // attempted to connect and failed in last X hours
 

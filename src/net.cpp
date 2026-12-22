@@ -2813,6 +2813,8 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
         bool fFeeler = false;
         // If set, this feeler is restricted to addresses from direct_feeler_nets.
         bool direct_feeler = false;
+        // Whether this feeler tests a tried table collision (only used for logging).
+        bool tests_collision = false;
         std::unordered_set<Network> direct_feeler_nets;
         std::optional<Network> preferred_net;
         const auto reachable_nets{g_reachable_nets.All()};
@@ -2958,6 +2960,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                     }
                 }
 
+                tests_collision = addr.IsValid();
                 if (!addr.IsValid()) {
                     // No tried table collisions. Select a new table address
                     // for our feeler.
@@ -2969,6 +2972,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                     // connection anyway, so this avoids inadvertently evicting
                     // a currently-connected peer.
                     addrman.get().Good(addr);
+                    tests_collision = false;
                     // Select a new table address for our feeler instead.
                     std::tie(addr, addr_last_try) = addrman.get().Select(true, feeler_nets);
                 }
@@ -3036,7 +3040,7 @@ void CConnman::ThreadOpenConnections(const std::vector<std::string> connect, std
                 if (!m_interrupt_net->sleep_for(rng.rand_uniform_duration<CThreadInterrupt::Clock>(FEELER_SLEEP_WINDOW))) {
                     return;
                 }
-                LogDebug(BCLog::NET, "Making %sfeeler connection to %s\n", direct_feeler ? "direct " : "", addrConnect.ToStringAddrPort());
+                LogDebug(BCLog::NET, "Making %sfeeler connection to %s%s\n", direct_feeler ? "direct " : "", addrConnect.ToStringAddrPort(), tests_collision ? " (tried collision)" : "");
             }
 
             if (preferred_net != std::nullopt) LogDebug(BCLog::NET, "Making network specific connection to %s on %s.\n", addrConnect.ToStringAddrPort(), GetNetworkName(preferred_net.value()));
