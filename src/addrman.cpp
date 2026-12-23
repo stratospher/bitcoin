@@ -532,8 +532,10 @@ bool AddrManImpl::AddSingle(const CAddress& addr, const CNetAddr& source, std::c
 {
     AssertLockHeld(cs);
 
-    if (!addr.IsRoutable())
+    if (!addr.IsRoutable()) {
+        LogInfo("### addrman %s: not added (not routable)\n", addr.ToStringAddrPort());
         return false;
+    }
 
     nid_type nId;
     AddrInfo* pinfo = Find(addr, &nId);
@@ -556,21 +558,30 @@ bool AddrManImpl::AddSingle(const CAddress& addr, const CNetAddr& source, std::c
 
         // do not update if no new information is present
         if (addr.nTime <= pinfo->nTime) {
+            LogInfo("### addrman %s: not added (already known, no newer nTime)\n", addr.ToStringAddrPort());
             return false;
         }
 
         // do not update if the entry was already in the "tried" table
-        if (pinfo->fInTried)
+        if (pinfo->fInTried) {
+            LogInfo("### addrman %s: not added (already in tried table)\n", addr.ToStringAddrPort());
             return false;
+        }
 
         // do not update if the max reference count is reached
-        if (pinfo->nRefCount == ADDRMAN_NEW_BUCKETS_PER_ADDRESS)
+        if (pinfo->nRefCount == ADDRMAN_NEW_BUCKETS_PER_ADDRESS) {
+            LogInfo("### addrman %s: not added (max new-table references reached)\n", addr.ToStringAddrPort());
             return false;
+        }
 
         // stochastic test: previous nRefCount == N: 2^N times harder to increase it
         if (pinfo->nRefCount > 0) {
             const int nFactor{1 << pinfo->nRefCount};
-            if (insecure_rand.randrange(nFactor) != 0) return false;
+            if (insecure_rand.randrange(nFactor) != 0) {
+                LogInfo("### addrman %s: not added (stochastic new-bucket test, nRefCount=%d)\n",
+                        addr.ToStringAddrPort(), pinfo->nRefCount);
+                return false;
+            }
         }
     } else {
         pinfo = Create(addr, source, &nId);
@@ -596,10 +607,16 @@ bool AddrManImpl::AddSingle(const CAddress& addr, const CNetAddr& source, std::c
             LogDebug(BCLog::ADDRMAN, "Added %s%s to new[%i][%i]\n",
                      addr.ToStringAddrPort(), (mapped_as ? strprintf(" mapped to AS%i", mapped_as) : ""), nUBucket, nUBucketPos);
         } else {
+            const AddrInfo& infoExisting = mapInfo[vvNew[nUBucket][nUBucketPos]];
+            LogInfo("### addrman %s: not added (new[%i][%i] occupied by %s, not evicted)\n",
+                    addr.ToStringAddrPort(), nUBucket, nUBucketPos, infoExisting.ToStringAddrPort());
             if (pinfo->nRefCount == 0) {
                 Delete(nId);
             }
         }
+    } else {
+        LogInfo("### addrman %s: not added (already present in new[%i][%i])\n",
+                addr.ToStringAddrPort(), nUBucket, nUBucketPos);
     }
     return fInsert;
 }
@@ -648,6 +665,9 @@ bool AddrManImpl::Good_(const CService& addr, bool test_before_evict, NodeSecond
                  colliding_entry != mapInfo.end() ? colliding_entry->second.ToStringAddrPort() : "<unknown-addr>",
                  addr.ToStringAddrPort(),
                  m_tried_collisions.size());
+        LogInfo("### addrman: Collision with %s while attempting to move %s to tried table\n",
+                colliding_entry != mapInfo.end() ? colliding_entry->second.ToStringAddrPort() : "<unknown-addr>",
+                addr.ToStringAddrPort());
         return false;
     } else {
         // move nId to the tried tables
@@ -663,7 +683,10 @@ bool AddrManImpl::Add_(const std::vector<CAddress>& vAddr, const CNetAddr& sourc
 {
     int added{0};
     for (std::vector<CAddress>::const_iterator it = vAddr.begin(); it != vAddr.end(); it++) {
-        added += AddSingle(*it, source, time_penalty) ? 1 : 0;
+        const bool result{AddSingle(*it, source, time_penalty)};
+        added += result ? 1 : 0;
+        LogInfo("### addrman %s from %s: %s\n",
+                it->ToStringAddrPort(), source.ToStringAddr(), result ? "added" : "dropped");
     }
     if (added > 0) {
         LogDebug(BCLog::ADDRMAN, "Added %i addresses (of %i) from %s: %i tried, %i new\n", added, vAddr.size(), source.ToStringAddr(), nTried, nNew);
@@ -930,6 +953,7 @@ void AddrManImpl::ResolveCollisions_()
 
                 // Has successfully connected in last X hours
                 if (current_time - info_old.m_last_success < ADDRMAN_REPLACEMENT) {
+                    LogDebug(BCLog::ADDRMAN, "Keeping %s, not replacing with %s in tried table\n", info_old.ToStringAddrPort(), info_new.ToStringAddrPort());
                     erase_collision = true;
                 } else if (current_time - info_old.m_last_try < ADDRMAN_REPLACEMENT) { // attempted to connect and failed in last X hours
 
@@ -960,7 +984,7 @@ void AddrManImpl::ResolveCollisions_()
     }
 }
 
-std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_()
+std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
     AssertLockHeld(cs);
 
@@ -970,23 +994,39 @@ std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision_()
 
     // Selects a random element from m_tried_collisions
     std::advance(it, insecure_rand.randrange(m_tried_collisions.size()));
-    nid_type id_new = *it;
 
-    // If id_new not found in mapInfo remove it from m_tried_collisions
-    if (!mapInfo.contains(id_new)) {
-        m_tried_collisions.erase(it);
-        return {};
+    // If its to-be-evicted entry is not on one of the `networks` or was tried after
+    // `max_last_try`, move through the set, wrapping around, until a match is found.
+    const size_t num_collisions{m_tried_collisions.size()};
+    for (size_t i{0}; i < num_collisions; ++i) {
+        if (it == m_tried_collisions.end()) it = m_tried_collisions.begin();
+
+        nid_type id_new = *it;
+
+        // If id_new not found in mapInfo remove it from m_tried_collisions
+        if (!mapInfo.contains(id_new)) {
+            it = m_tried_collisions.erase(it);
+            continue;
+        }
+
+        const AddrInfo& newInfo = mapInfo[id_new];
+
+        // which tried bucket to move the entry to
+        int tried_bucket = newInfo.GetTriedBucket(nKey, m_netgroupman);
+        int tried_bucket_pos = newInfo.GetBucketPosition(nKey, false, tried_bucket);
+
+        const nid_type id_old{vvTried[tried_bucket][tried_bucket_pos]};
+        if (Assume(id_old != -1)) {
+            const AddrInfo& info_old = mapInfo[id_old];
+            // The old entry can't be tested if its network isn't one we can reach.
+            if ((networks.empty() || networks.contains(info_old.GetNetwork())) && info_old.m_last_try <= max_last_try) {
+                return {info_old, info_old.m_last_try};
+            }
+        }
+        ++it;
     }
 
-    const AddrInfo& newInfo = mapInfo[id_new];
-
-    // which tried bucket to move the entry to
-    int tried_bucket = newInfo.GetTriedBucket(nKey, m_netgroupman);
-    int tried_bucket_pos = newInfo.GetBucketPosition(nKey, false, tried_bucket);
-
-    Assume(vvTried[tried_bucket][tried_bucket_pos] != -1);
-    const AddrInfo& info_old = mapInfo[vvTried[tried_bucket][tried_bucket_pos]];
-    return {info_old, info_old.m_last_try};
+    return {};
 }
 
 std::optional<AddressPosition> AddrManImpl::FindAddressEntry_(const CAddress& addr)
@@ -1197,11 +1237,11 @@ void AddrManImpl::ResolveCollisions()
     Check();
 }
 
-std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision()
+std::pair<CAddress, NodeSeconds> AddrManImpl::SelectTriedCollision(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
     LOCK(cs);
     Check();
-    auto ret = SelectTriedCollision_();
+    auto ret = SelectTriedCollision_(networks, max_last_try);
     Check();
     return ret;
 }
@@ -1307,9 +1347,9 @@ void AddrMan::ResolveCollisions()
     m_impl->ResolveCollisions();
 }
 
-std::pair<CAddress, NodeSeconds> AddrMan::SelectTriedCollision()
+std::pair<CAddress, NodeSeconds> AddrMan::SelectTriedCollision(const std::unordered_set<Network>& networks, NodeSeconds max_last_try)
 {
-    return m_impl->SelectTriedCollision();
+    return m_impl->SelectTriedCollision(networks, max_last_try);
 }
 
 std::pair<CAddress, NodeSeconds> AddrMan::Select(bool new_only, const std::unordered_set<Network>& networks) const
